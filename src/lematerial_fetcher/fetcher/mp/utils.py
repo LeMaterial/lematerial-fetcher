@@ -278,7 +278,7 @@ def map_tasks_to_functionals(
             continue
 
         if functional in MP_FUNCTIONAL_MAPPING:
-            if functional == Functional.PBE and calc_type == "GGA+U":
+            if functional == "GGA+U":
                 functional_tasks["GGA+U"].append(tasks[task_id])
             else:
                 functional_tasks[MP_FUNCTIONAL_MAPPING[functional]].append(
@@ -288,11 +288,11 @@ def map_tasks_to_functionals(
     # For PBE, prefer GGA+U over GGA
     # Except for trajectories, where we take both
     # and let the filtering decide which steps to keep
-    if "GGA+U" in functional_tasks:
+    if gga_u_tasks := functional_tasks.pop("GGA+U", None):
         if keep_all_calculations:
-            functional_tasks[Functional.PBE].extend(functional_tasks["GGA+U"])
+            functional_tasks[Functional.PBE].extend(gga_u_tasks)
         else:
-            functional_tasks[Functional.PBE] = functional_tasks["GGA+U"]
+            functional_tasks[Functional.PBE] = gga_u_tasks
 
     def _static_lowest_energy(task: RawStructure) -> RawStructure:
         parameters = task.attributes["input"]["parameters"]
