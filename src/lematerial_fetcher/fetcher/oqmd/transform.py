@@ -308,6 +308,42 @@ class BaseOQMDTransformer(BaseTransformer):
             "Ca",
         ]
 
+    def _get_cross_compatibility(self, elements: list[str], settings: str) -> bool:
+        """
+        Whether an OQMD calculation is compatible with Materials Project and Alexandria.
+
+        Requires a spin-polarized calculation, matching pseudopotentials, and matching
+        Hubbard U corrections. OQMD uses different U values than MP for most oxides,
+        and applies no U to fluorides. Co oxides are kept because their U values
+        only differ by 0.02 eV.
+
+        Parameters
+        ----------
+        elements : list[str]
+            The elements of the structure.
+        settings : str
+            The settings of the calculation, as stored in the OQMD database.
+
+        Returns
+        -------
+        bool
+            True if the calculation is cross-compatible, False otherwise.
+        """
+        elements = set(elements)
+        different_hubbard_u = {
+            "O": {"V", "Cr", "Mn", "Fe", "Ni", "Cu", "Th", "U", "Np", "Pu", "Mo", "W"},
+            "F": {"Co", "Cr", "Fe", "Mn", "Mo", "Ni", "V", "W"},
+        }
+
+        return (
+            ast.literal_eval(settings).get("ispin") in ["2", 2]
+            and elements.isdisjoint(self.exclude_elements)
+            and not any(
+                anion in elements and elements & metals
+                for anion, metals in different_hubbard_u.items()
+            )
+        )
+
     def _get_calculations(
         self,
         raw_structures: list[RawStructure | dict[str, Any]],
@@ -600,19 +636,9 @@ class OQMDTransformer(
                 values_dict[key] = optimade_keys_from_structure[key]
 
             values_dict["functional"] = Functional.PBE
-            # Compatibility of the DFT settings
-            # dict from string to dict
-            settings = ast.literal_eval(static_calculation["settings"])
-            if settings.get("ispin", None) in ["2", 2]:
-                values_dict["cross_compatibility"] = True
-            else:
-                values_dict["cross_compatibility"] = False
-
-            if any(
-                element in values_dict["elements"] for element in self.exclude_elements
-            ):
-                # TODO(Ramlaoui): Do we just want to skip the structure or set cross_compatibility to False?
-                values_dict["cross_compatibility"] = False
+            values_dict["cross_compatibility"] = self._get_cross_compatibility(
+                values_dict["elements"], static_calculation["settings"]
+            )
 
             try:
                 optimade_structure = OptimadeStructure(
@@ -797,19 +823,9 @@ class OQMDTrajectoryTransformer(
                 output_values_dict = values_dict_dict[calculation["output_id"]]
                 output_values_dict["energy"] = calculation["energy"]
 
-                if any(
-                    element in input_values_dict["elements"]
-                    for element in self.exclude_elements
-                ):
-                    cross_compatibility = False
-
-                # Compatibility of the DFT settings
-                # dict from string to dict
-                settings = ast.literal_eval(calculation["settings"])
-                if settings.get("ispin", None) in ["2", 2]:
-                    cross_compatibility = True
-                else:
-                    cross_compatibility = False
+                cross_compatibility = self._get_cross_compatibility(
+                    input_values_dict["elements"], calculation["settings"]
+                )
 
                 # No need to add the input relaxation step if its an intermediary relaxation number
                 # because it was already the output of the previous relaxation number
