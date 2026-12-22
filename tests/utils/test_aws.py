@@ -96,6 +96,45 @@ def test_get_latest_collection_version_prefix_success(mock_s3_client):
     assert result == "collections/2023-03-01/materials"
 
 
+@pytest.mark.parametrize(
+    "prefixes, expected",
+    [
+        # Undated prefixes are Delta tables, and sort after the dates
+        (["2025-02-12", "2025-09-25", "materials", "thermo"], "2025-09-25"),
+        (["2025-02-12-post", "2025-02-12-post1", "2025-02-12"], "2025-02-12-post1"),
+        (["2025-02-12-post", "2025-02-12"], "2025-02-12-post"),
+        (["2025-02-12-post9", "2025-02-12-post10"], "2025-02-12-post10"),
+    ],
+)
+def test_get_latest_collection_version_prefix_selection(
+    mock_s3_client, prefixes, expected
+):
+    stubber, client = mock_s3_client
+    stubber.add_response(
+        "list_objects_v2",
+        {"CommonPrefixes": [{"Prefix": f"collections/{p}/"} for p in prefixes]},
+    )
+
+    with stubber:
+        result = get_latest_collection_version_prefix(
+            client, "test-bucket", "collections", "materials"
+        )
+
+    assert result == f"collections/{expected}/materials"
+
+
+def test_get_latest_collection_version_prefix_only_undated(mock_s3_client):
+    stubber, client = mock_s3_client
+    stubber.add_response(
+        "list_objects_v2", {"CommonPrefixes": [{"Prefix": "collections/materials/"}]}
+    )
+
+    with stubber, pytest.raises(ValueError, match="No date directories found"):
+        get_latest_collection_version_prefix(
+            client, "test-bucket", "collections", "materials"
+        )
+
+
 def test_get_latest_collection_version_prefix_no_dates(mock_s3_client):
     """Test handling of empty collections directory"""
     stubber, client = mock_s3_client
