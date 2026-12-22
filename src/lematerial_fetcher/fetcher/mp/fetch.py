@@ -1,4 +1,5 @@
 # Copyright 2025 Entalpic
+import re
 from datetime import datetime
 from multiprocessing import Manager
 from typing import Any
@@ -78,13 +79,23 @@ class MPFetcher(BaseFetcher):
             self.aws_client, self.config.mp_bucket_name, prefix
         )
 
+        # The materials table keeps all of its releases: collections/materials/version=YYYY-MM-DD/
+        releases = [
+            match.group()
+            for key in object_keys
+            if (match := re.search(r"/version=\d{4}-\d{2}-\d{2}/", key["key"]))
+        ]
+        if releases:
+            logger.info(f"Using latest materials release: {max(releases)}")
+            object_keys = [key for key in object_keys if max(releases) in key["key"]]
+
         filtered_keys = []
         latest_modified = None  # used to update the dataset version
         for key in object_keys:
-            # filter out manifest files and non-JSONL files
+            # filter out manifest files and files that are neither JSONL nor Parquet
             if not (
-                key["key"].endswith(".jsonl.gz")
-                and "manifest.jsonl.gz" not in key["key"]
+                key["key"].endswith((".jsonl.gz", ".parquet"))
+                and "manifest" not in key["key"]
             ):
                 continue
 
@@ -162,6 +173,7 @@ class MPFetcher(BaseFetcher):
             )
             return True
         except Exception as e:
+            logger.error(f"Error processing {batch}: {str(e)}")
             shared_critical_error = BaseFetcher.is_critical_error(e)
             if shared_critical_error and manager_dict is not None:
                 manager_dict["occurred"] = True  # shared across processes

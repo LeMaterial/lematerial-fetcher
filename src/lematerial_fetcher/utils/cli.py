@@ -224,7 +224,7 @@ def get_default_mp_bucket_name(tasks: bool = False) -> str:
     default_mp_bucket_name = (
         "materialsproject-parsed" if tasks else "materialsproject-build"
     )
-    default_mp_bucket_prefix = "tasks_atomate2" if tasks else "collections"
+    default_mp_bucket_prefix = "tasks_atomate2" if tasks else "collections/materials"
 
     return default_mp_bucket_name, default_mp_bucket_prefix
 
@@ -242,7 +242,7 @@ def add_mp_fetch_options(f):
             "--mp-bucket-prefix",
             type=str,
             envvar="LEMATERIALFETCHER_MP_BUCKET_PREFIX",
-            help="MP bucket prefix. For tasks, use 'tasks', for structures use 'structures'. If not specified, will use the defaults based on --tasks.",
+            help="MP bucket prefix. For tasks, use 'tasks_atomate2', for structures use 'collections/materials'. If not specified, will use the defaults based on --tasks.",
         ),
     ]
     for decorator in reversed(decorators):

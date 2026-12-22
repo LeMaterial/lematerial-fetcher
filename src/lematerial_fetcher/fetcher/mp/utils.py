@@ -5,7 +5,9 @@ from collections import defaultdict
 from enum import Enum
 from typing import Optional
 
+import pyarrow.parquet as pq
 from botocore.client import BaseClient
+from pyarrow.fs import S3FileSystem
 
 from lematerial_fetcher.database.postgres import Database, StructuresDatabase
 from lematerial_fetcher.models.models import RawStructure
@@ -19,6 +21,10 @@ MP_FUNCTIONAL_MAPPING = {
     "r2SCAN": Functional.r2SCAN,
     "SCAN": Functional.SCAN,
 }
+
+# Largest numeric Materials Project ID. MP displays the IDs up to this one as
+# `mp-<number>` and the newer ones as `mp-<letters>` (see `AlphaID` in emmet-core).
+MP_MAX_NUMERIC_ID = 3347529
 
 
 class TaskType(Enum):
@@ -36,7 +42,7 @@ def add_s3_object_to_db(
 ):
     """
     Process a single S3 object and add it to the database.
-    This assumes that the S3 object is a JSONL file that is compressed into a gzip file.
+    The S3 object is either a JSONL file compressed into a gzip file or a Parquet file.
 
     Parameters
     ----------
@@ -52,9 +58,14 @@ def add_s3_object_to_db(
     logger.info(f"Starting to process: {object_key}")
 
     # download and process the S3 object
-    response = aws_client.get_object(Bucket=bucket_name, Key=object_key)
-    with gzip.GzipFile(fileobj=response["Body"]) as gzipped_file:
-        add_jsonl_file_to_db(gzipped_file, db, log_every)
+    if object_key.endswith(".parquet"):
+        s3 = S3FileSystem(anonymous=True, region="us-east-1")
+        with s3.open_input_file(f"{bucket_name}/{object_key}") as parquet_file:
+            add_parquet_file_to_db(parquet_file, db, log_every)
+    else:
+        response = aws_client.get_object(Bucket=bucket_name, Key=object_key)
+        with gzip.GzipFile(fileobj=response["Body"]) as gzipped_file:
+            add_jsonl_file_to_db(gzipped_file, db, log_every)
 
     logger.info(f"Completed processing: {object_key}")
 
@@ -124,6 +135,76 @@ def add_jsonl_file_to_db(gzipped_file, db: Database, log_every: int = 1000):
         db.batch_insert_data(structures)
 
     logger.info(f"Completed processing {processed} records")
+
+
+def get_canonical_mp_id(mp_id: str) -> str:
+    """
+    Convert an alphabetical Materials Project ID to the form displayed by MP.
+
+    The alphabetical IDs are the previous numbers in base 26, padded with "a"
+    (e.g. "mp-aaaaaaft" is "mp-149"). They are converted back to numbers so that they
+    match the tasks and the IDs of the previous releases. The IDs that were created
+    after the change have no numeric form and stay alphabetical.
+
+    Parameters
+    ----------
+    mp_id : str
+        Alphabetical ID, with or without the "mp-" prefix.
+
+    Returns
+    -------
+    str
+        ID with the "mp-" prefix, e.g. "mp-149" or "mp-aaahmndr".
+    """
+    letters = mp_id.removeprefix("mp-")
+    number = 0
+    for letter in letters:
+        number = number * 26 + ord(letter) - ord("a")
+    return f"mp-{number if number <= MP_MAX_NUMERIC_ID else letters}"
+
+
+def add_parquet_file_to_db(parquet_file, db: Database, batch_size: int = 1000):
+    """
+    Add the materials of a Parquet file to the database, in the same format as the
+    materials of the JSONL files.
+
+    Parameters
+    ----------
+    parquet_file : file object
+        A Parquet file object from the Materials Project materials table.
+    db : Database
+        Database instance for storing the data.
+    batch_size : int
+        Number of materials to read and insert at once.
+    """
+    processed = 0
+    for batch in pq.ParquetFile(parquet_file).iter_batches(batch_size=batch_size):
+        structures = []
+        for row in batch.to_pylist():
+            # Dates are nested at different levels, and maps are read as lists of tuples
+            row = json.loads(
+                json.dumps(row, default=lambda date: {"$date": date.isoformat()})
+            )
+            for key in ["composition", "composition_reduced"]:
+                row[key] = dict(row[key])
+            for key in ["calc_types", "task_types", "run_types"]:
+                row[key] = {get_canonical_mp_id(k): v for k, v in row[key]}
+            for key in ["task_ids", "deprecated_tasks"]:
+                row[key] = [get_canonical_mp_id(task_id) for task_id in row[key]]
+            row["material_id"] = get_canonical_mp_id(row["material_id"])
+
+            structures.append(
+                RawStructure(
+                    id=row["material_id"],
+                    type="mp-material",
+                    attributes=row,
+                    last_modified=row["last_updated"]["$date"],
+                )
+            )
+
+        db.batch_insert_data(structures)
+        processed += len(structures)
+        logger.info(f"Processed {processed} records")
 
 
 def extract_static_structure_optimization_tasks(

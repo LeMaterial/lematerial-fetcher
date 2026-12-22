@@ -101,7 +101,7 @@ lematerial-fetcher [GLOBAL_OPTIONS] COMMAND [COMMAND_OPTIONS]
 1. **Materials Project (MP)**
 
    ```bash
-   # Fetch structures
+   # Fetch structures (latest release of the materials table)
    lematerial-fetcher mp fetch --table-name mp_structures --num-workers 4
    
    # Fetch tasks
@@ -114,7 +114,7 @@ lematerial-fetcher [GLOBAL_OPTIONS] COMMAND [COMMAND_OPTIONS]
 2. **Alexandria**
 
    ```bash
-   # Fetch structures
+   # Fetch structures (pbe, pbesol or scan, each in its own table)
    lematerial-fetcher alexandria fetch --table-name alex_structures --functional pbe
    
    # Fetch trajectories
