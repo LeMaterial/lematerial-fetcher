@@ -1,5 +1,6 @@
 # Copyright 2025 Entalpic
 import io
+import re
 from typing import Any, List
 
 import boto3
@@ -72,34 +73,20 @@ def get_latest_collection_version_prefix(
         Bucket=bucket_name, Prefix=f"{bucket_prefix}/", Delimiter="/"
     )
 
-    if "CommonPrefixes" not in response or not response["CommonPrefixes"]:
+    # Undated prefixes (e.g. collections/materials/) hold the newer Delta tables
+    versions = []
+    for common_prefix in response.get("CommonPrefixes", []):
+        prefix = common_prefix["Prefix"]
+        match = re.search(r"/(\d{4}-\d{2}-\d{2})(-post(\d*))?/$", prefix)
+        if match:
+            date, is_post, post_number = match.groups()
+            versions.append((date, bool(is_post), int(post_number or 0), prefix))
+
+    if not versions:
         raise ValueError("No date directories found in collections/")
 
-    all_prefixes = [prefix["Prefix"] for prefix in response["CommonPrefixes"]]
-    # Group prefixes by date (everything before the post part)
-    date_groups = {}
-    for prefix in all_prefixes:
-        # Remove trailing slash and split by '-post'
-        base = prefix.rstrip("/")
-        if "-post" in base:
-            date_part = base.split("-post")[0]
-            post_num = int(base.split("-post")[1]) if base.split("-post")[1] else 0
-        else:
-            date_part = base
-            post_num = 0
-
-        if date_part not in date_groups:
-            date_groups[date_part] = []
-        date_groups[date_part].append((post_num, base))
-
-    latest_date = max(date_groups.keys())
-    latest_prefix = max(date_groups[latest_date], key=lambda x: x[0])[1]
-
-    if latest_prefix.endswith("/"):
-        latest_prefix = latest_prefix[:-1]
-
     # construct the final path: collections/YYYY-MM-DD/materials
-    return f"{latest_prefix}/{collections_prefix}"
+    return f"{max(versions)[-1]}{collections_prefix}"
 
 
 def list_s3_objects(client, bucket_name: str, prefix: str) -> List[dict[str, Any]]:
