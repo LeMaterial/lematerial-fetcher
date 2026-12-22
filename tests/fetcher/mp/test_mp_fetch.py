@@ -5,6 +5,8 @@ from datetime import datetime, timedelta
 from io import BytesIO
 from unittest.mock import MagicMock, patch
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from lematerial_fetcher.database.postgres import DatasetVersions, StructuresDatabase
@@ -12,7 +14,9 @@ from lematerial_fetcher.fetch import ItemsInfo
 from lematerial_fetcher.fetcher.mp.fetch import MPFetcher
 from lematerial_fetcher.fetcher.mp.utils import (
     add_jsonl_file_to_db,
+    add_parquet_file_to_db,
     add_s3_object_to_db,
+    get_canonical_mp_id,
 )
 from lematerial_fetcher.utils.config import FetcherConfig
 
@@ -347,3 +351,96 @@ class TestMPFetcher:
             version = fetcher.get_new_version()
             today = datetime.now().strftime("%Y-%m-%d")
             assert version == today
+
+
+@pytest.mark.parametrize(
+    "mp_id, expected",
+    [
+        ("mp-aaaaaaft", "mp-149"),
+        ("aaaaaaft", "mp-149"),  # tasks are listed without the prefix
+        ("mp-aaahilzd", "mp-3347529"),
+        ("mp-aaahilze", "mp-aaahilze"),  # has no numeric form
+    ],
+)
+def test_get_canonical_mp_id(mp_id, expected):
+    assert get_canonical_mp_id(mp_id) == expected
+
+
+def test_add_parquet_file_to_db(mock_db):
+    updated = datetime(2026, 9, 28, 1, 2, 3)
+    str_map, float_map = (
+        pa.map_(pa.string(), pa.string()),
+        pa.map_(pa.string(), pa.float64()),
+    )
+    columns = {
+        "material_id": pa.array(["mp-aaaaaaft"]),
+        "composition": pa.array([[("Si", 2.0)]], float_map),
+        "composition_reduced": pa.array([[("Si", 1.0)]], float_map),
+        "calc_types": pa.array([[("aaaaaaft", "GGA Static")]], str_map),
+        "task_types": pa.array([[("aaaaaaft", "Static")]], str_map),
+        "run_types": pa.array([[("aaaaaaft", "GGA")]], str_map),
+        "task_ids": pa.array([["aaaaaaft"]]),
+        "deprecated_tasks": pa.array([["aaaaaafu"]]),
+        "last_updated": pa.array([updated]),
+        "builder_meta": pa.array([{"license": "BY-C", "build_date": updated}]),
+    }
+    parquet_file = BytesIO()
+    pq.write_table(pa.table(columns), parquet_file)
+
+    add_parquet_file_to_db(parquet_file, mock_db)
+
+    (structure,) = mock_db.batch_insert_data.call_args.args[0]
+    date = {"$date": "2026-09-28T01:02:03"}
+    assert structure.id == "mp-149"
+    assert structure.last_modified == date["$date"]
+    assert structure.attributes == {
+        "material_id": "mp-149",
+        "composition": {"Si": 2.0},
+        "composition_reduced": {"Si": 1.0},
+        "calc_types": {"mp-149": "GGA Static"},
+        "task_types": {"mp-149": "Static"},
+        "run_types": {"mp-149": "GGA"},
+        "task_ids": ["mp-149"],
+        "deprecated_tasks": ["mp-150"],
+        "last_updated": date,
+        "builder_meta": {"license": "BY-C", "build_date": date},
+    }
+
+
+@pytest.mark.parametrize(
+    "keys, expected",
+    [
+        (
+            [
+                "collections/materials/_delta_log/00000000000000000000.json",
+                "collections/materials/version=2026-04-13/part-0.parquet",
+                "collections/materials/version=2026-09-28/part-0.parquet",
+                "collections/materials/version=2026-09-28/part-1.parquet",
+            ],
+            [
+                "collections/materials/version=2026-09-28/part-0.parquet",
+                "collections/materials/version=2026-09-28/part-1.parquet",
+            ],
+        ),
+        (
+            [
+                "tasks_atomate2/format=jsonl/manifest.parquet",
+                "tasks_atomate2/format=jsonl/nelements=1/tasks.jsonl.gz",
+            ],
+            ["tasks_atomate2/format=jsonl/nelements=1/tasks.jsonl.gz"],
+        ),
+    ],
+)
+def test_get_items_to_process(mock_config, mock_version_db, keys, expected):
+    mock_version_db.get_last_synced_version.return_value = None
+    objects = [
+        {"key": key, "metadata": {"LastModified": datetime(2026, 9, 28)}}
+        for key in keys
+    ]
+    with (
+        patch("lematerial_fetcher.fetch.DatasetVersions", return_value=mock_version_db),
+        patch(
+            "lematerial_fetcher.fetcher.mp.fetch.list_s3_objects", return_value=objects
+        ),
+    ):
+        assert MPFetcher(mock_config).get_items_to_process().items == expected

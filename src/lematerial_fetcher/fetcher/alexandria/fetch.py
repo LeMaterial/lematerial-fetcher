@@ -1,5 +1,7 @@
 # Copyright 2025 Entalpic
+import bz2
 import gc
+import io
 import os
 from dataclasses import dataclass
 from datetime import datetime
@@ -7,6 +9,7 @@ from multiprocessing import Manager
 from typing import Any
 
 import ijson
+from pymatgen.core import Structure
 from tqdm import tqdm
 
 from lematerial_fetcher.database.postgres import StructuresDatabase
@@ -23,6 +26,7 @@ from lematerial_fetcher.utils.io import (
     list_download_links_from_page,
 )
 from lematerial_fetcher.utils.logging import logger
+from lematerial_fetcher.utils.structure import get_optimade_from_pymatgen
 
 
 @dataclass
@@ -174,9 +178,7 @@ class AlexandriaFetcher(BaseFetcher):
 
             except Exception as e:
                 # Check if this is a critical error
-                logger.error(
-                    f"Error processing batch: {str(e)} at offset {batch.offset}"
-                )
+                logger.error(f"Error processing batch: {str(e)} at {batch}")
                 shared_critical_error = BaseFetcher.is_critical_error(e)
                 if shared_critical_error and manager_dict is not None:
                     manager_dict["occurred"] = True  # shared across processes
@@ -196,6 +198,101 @@ class AlexandriaFetcher(BaseFetcher):
     def get_new_version(self) -> str:
         """Get a new version string."""
         return datetime.utcnow().isoformat()
+
+
+def read_scan_entry(entry: dict[str, Any], last_modified: str) -> RawStructure:
+    """
+    Convert a pymatgen entry of the SCAN files to the same format as the API items.
+
+    Parameters
+    ----------
+    entry : dict[str, Any]
+        ComputedStructureEntry dictionary
+    last_modified : str
+        The last modified date of the file
+
+    Returns
+    -------
+    RawStructure
+        The converted structure
+    """
+    structure = Structure.from_dict(entry["structure"])
+    data = entry["data"]
+    return RawStructure(
+        id=data["mat_id"],
+        type="structures",
+        attributes={
+            **get_optimade_from_pymatgen(structure),
+            "immutable_id": data["mat_id"],
+            "last_modified": last_modified,
+            "_alexandria_xc_functional": "scan",
+            "_alexandria_forces": structure.site_properties["forces"],
+            "_alexandria_magnetic_moments": structure.site_properties["magmom"],
+            "_alexandria_charges": structure.site_properties["charge"],
+            "_alexandria_stress_tensor": data["stress"],
+            "_alexandria_energy": data["energy_total"],
+            "_alexandria_energy_corrected": data["energy_corrected"],
+            "_alexandria_magnetization": data["total_mag"],
+            "_alexandria_band_gap": data["band_gap_ind"],
+            "_alexandria_dos_ef": data["dos_ef"],
+        },
+        last_modified=last_modified,
+    )
+
+
+class AlexandriaScanFetcher(AlexandriaFetcher):
+    """Fetcher for the Alexandria SCAN files, which the API does not serve."""
+
+    def get_items_to_process(self) -> ItemsInfo:
+        """Get the files to process."""
+        files = list_download_links_from_page(
+            self.config.base_url, pattern=r"^alexandria_scan_\d+\.json\.bz2$"
+        )
+        return ItemsInfo(start_offset=0, items=files, total_count=len(files))
+
+    @staticmethod
+    def _process_batch(
+        batch: Any, config: FetcherConfig, manager_dict: dict, worker_id: int = 0
+    ) -> bool:
+        """
+        Process a single SCAN file.
+
+        Parameters
+        ----------
+        batch : dict
+            Download link of the file, with its "url" and "last_modified" date
+        config : FetcherConfig
+            Configuration object
+        manager_dict : dict
+            Shared dictionary for inter-process communication
+        worker_id : int
+            The ID of the worker
+
+        Returns
+        -------
+        bool
+            True if successful, False if failed
+        """
+        try:
+            db = StructuresDatabase(config.db_conn_str, config.table_name)
+            response = create_session().get(batch["url"])
+            response.raise_for_status()
+
+            structures = []
+            with bz2.open(io.BytesIO(response.content)) as file:
+                for entry in ijson.items(file, "entries.item", use_float=True):
+                    structures.append(read_scan_entry(entry, batch["last_modified"]))
+                    if len(structures) == config.log_every:
+                        db.batch_insert_data(structures)
+                        structures = []
+            db.batch_insert_data(structures)
+            return True
+
+        except Exception as e:
+            logger.error(f"Error processing {batch['url']}: {str(e)}")
+            if BaseFetcher.is_critical_error(e) and manager_dict is not None:
+                manager_dict["occurred"] = True  # shared across processes
+            return False
 
 
 class AlexandriaTrajectoryFetcher(BaseFetcher):
