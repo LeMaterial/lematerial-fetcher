@@ -17,6 +17,7 @@ from dotenv import load_dotenv
 
 from lematerial_fetcher.fetcher.alexandria.fetch import (
     AlexandriaFetcher,
+    AlexandriaScanFetcher,
     AlexandriaTrajectoryFetcher,
 )
 from lematerial_fetcher.fetcher.alexandria.transform import (
@@ -58,11 +59,11 @@ load_dotenv(override=True)
 _ALEXANDRIA_BASE_URL = {
     "pbesol": "https://alexandria.icams.rub.de/pbesol/v1/structures",
     "pbe": "https://alexandria.icams.rub.de/pbe/v1/structures",
-    "scan": "https://alexandria.icams.rub.de/scan/v1/structures",
+    "scan": "https://alexandria.icams.rub.de/data/scan/",
 }
 _ALEXANDRIA_TRAJECTORY_BASE_URL = {
-    "pbe": "https://alexandria.icams.rub.de/data/pbe/geo_opt_paths/",
-    "pbesol": "https://alexandria.icams.rub.de/data/pbesol/geo_opt_paths/",
+    "pbe": "https://alexandria.icams.rub.de/data/geo_opt_paths/2025.07.02/pbe/",
+    "pbesol": "https://alexandria.icams.rub.de/data/geo_opt_paths/2024.05.24/pbesol/",
 }
 _OQMD_BASE_URL = "https://oqmd.org/download/"
 
@@ -250,6 +251,8 @@ def alexandria_fetch(ctx, traj, base_url, functional, **config_kwargs):
     try:
         if traj:
             fetcher = AlexandriaTrajectoryFetcher(config=config, debug=ctx.obj["debug"])
+        elif functional == "scan":
+            fetcher = AlexandriaScanFetcher(config=config, debug=ctx.obj["debug"])
         else:
             fetcher = AlexandriaFetcher(config=config, debug=ctx.obj["debug"])
         fetcher.fetch()

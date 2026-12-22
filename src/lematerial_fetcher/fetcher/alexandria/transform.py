@@ -133,8 +133,9 @@ class AlexandriaTransformer(BaseTransformer):
 
         structures = [get_structure_from_key_mapping(key_mapping_functional, None)]
 
-        # Scan data is included with pbesol as fields with 'scan' prefix
-        if any("scan" in key for key in raw_structure.attributes):
+        # Scan data can be included with pbesol as fields with 'scan' prefix, which
+        # the API now returns empty
+        if raw_structure.attributes.get("_alexandria_scan_energy") is not None:
             key_mapping_scan = {
                 **key_mapping_base,
                 "_alexandria_scan_forces": "forces",
