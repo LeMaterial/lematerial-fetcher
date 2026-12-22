@@ -25,6 +25,19 @@ from lematerial_fetcher.utils.logging import logger
 
 
 class BaseMPTransformer:
+    def _has_open_license(self, raw_structure: RawStructure) -> bool:
+        """
+        Whether a material can be redistributed under CC-BY.
+        Materials Project includes GNoME materials that are licensed as BY-NC.
+        """
+        license = raw_structure.attributes["builder_meta"]["license"]
+        if license != "BY-C":
+            logger.warning(
+                f"Material {raw_structure.id} has a license of {license}, skipping"
+            )
+            return False
+        return True
+
     def get_new_transform_version(self) -> str:
         """
         Get the new transform version based on the latest processed data.
@@ -336,6 +349,9 @@ class MPTransformer(
             The transformed OptimadeStructure objects.
             If the list is empty, nothing from the structure should be included in the database.
         """
+        if not self._has_open_license(raw_structure):
+            return []
+
         tasks, calc_types = extract_static_structure_optimization_tasks(
             raw_structure, source_db, task_table_name
         )
@@ -524,6 +540,9 @@ class MPTrajectoryTransformer(
         list[Trajectory]
             The transformed Trajectory objects.
         """
+        if not self._has_open_license(raw_structure):
+            return []
+
         tasks, calc_types = extract_static_structure_optimization_tasks(
             raw_structure,
             source_db,
@@ -534,14 +553,6 @@ class MPTrajectoryTransformer(
         functionals = map_tasks_to_functionals(
             tasks, calc_types, keep_all_calculations=True
         )
-
-        # Only keep tasks with a BY-C license
-        license = raw_structure.attributes["builder_meta"]["license"]
-        if license != "BY-C":
-            logger.warning(
-                f"Material {raw_structure.id} has a license of {license}, skipping"
-            )
-            return []
 
         if not functionals:
             logger.warning(
