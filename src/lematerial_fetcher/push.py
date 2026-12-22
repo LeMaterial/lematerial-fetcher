@@ -135,14 +135,6 @@ class Push:
                 "cross_compatibility": Value("bool"),
                 "bawl_fingerprint": Value("string"),
                 "space_group_it_number": Value("int32"),
-                "compressed_charge_density": Value("string"),
-                "compressed_aeccar0": Value("string"),
-                "compressed_aeccar1": Value("string"),
-                "compressed_aeccar2": Value("string"),
-                "charge_density_grid_shape": Sequence(Value("int32")),
-                "bader_charges": Sequence(Value("float64")),
-                "bader_atomic_volume": Sequence(Value("float64")),
-                "ddec6_charges": Sequence(Value("float64")),
             }
         )
 
@@ -179,14 +171,6 @@ class Push:
         del features["charges"]
         del features["total_magnetization"]
         del features["bawl_fingerprint"]
-        del features["compressed_charge_density"]
-        del features["compressed_aeccar0"]
-        del features["compressed_aeccar1"]
-        del features["compressed_aeccar2"]
-        del features["charge_density_grid_shape"]
-        del features["bader_charges"]
-        del features["bader_atomic_volume"]
-        del features["ddec6_charges"]
 
         convert_features_dict.update(
             {
@@ -218,7 +202,6 @@ class Push:
 
         # Cross compatible entries:
         for functional in Functional:
-            functional = Functional.PBESOL
             limit_query = (
                 f"WHERE functional = '{functional.value}' AND cross_compatibility = 't'"
             )
@@ -304,11 +287,11 @@ class Push:
                     has_rows = cur.fetchone()[0]
 
                     if not has_rows:
-                        return None
+                        continue
 
                 # Get all the ids in the table to have faster queries later
                 with conn.cursor(name="server_cursor") as cur:
-                    query = f"SELECT id FROM {table_name} {limit_query}"
+                    query = f"SELECT id FROM {table_name} {limit_query} ORDER BY id"
                     if self.max_rows is not None and self.max_rows != -1:
                         query += f" LIMIT {self.max_rows};"
                     else:
@@ -332,61 +315,36 @@ class Push:
                 else:
                     columns = ", ".join(self.columns)
 
-                ids_at_offset = [ids[i * chunk_size] for i in range(num_chunks)]
+                chunk_tasks = [
+                    (
+                        i,
+                        ids[i * chunk_size],
+                        min(chunk_size, total_rows - i * chunk_size),
+                        data_dir,
+                        self.conn_str,
+                        limit_query,
+                        columns,
+                        table_name,
+                    )
+                    for i in range(num_chunks)
+                ]
                 del ids
 
                 # Process chunks in parallel if not in debug mode
                 if self.debug:
-                    for i in range(num_chunks):
-                        self.process_chunk(
-                            chunk_index=i,
-                            id_at_offset=ids_at_offset[i],
-                            chunk_size=chunk_size,
-                            num_chunks=num_chunks,
-                            data_dir=data_dir,
-                            conn_str=self.conn_str,
-                            config=self.config,
-                            limit_query=limit_query,
-                            columns=columns,
-                            table_name=table_name,
-                        )
+                    for task in chunk_tasks:
+                        self.process_chunk(*task)
                 else:
-                    chunk_tasks = [
-                        (
-                            i,
-                            ids_at_offset[i],
-                            chunk_size,
-                            num_chunks,
-                            data_dir,
-                            self.conn_str,
-                            self.config,
-                            limit_query,
-                            columns,
-                            table_name,
-                        )
-                        for i in range(num_chunks)
-                    ]
-
                     with ProcessPoolExecutor(
                         max_workers=self.config.num_workers
                     ) as executor:
-                        futures = {
-                            executor.submit(self.process_chunk, *task): task
+                        futures = [
+                            executor.submit(self.process_chunk, *task)
                             for task in chunk_tasks
-                        }
-
-                        # Process results as they complete
+                        ]
+                        # A failed chunk raises, so that we never push a partial dataset
                         for future in futures:
-                            try:
-                                result = future.result()
-                                if not result:
-                                    logger.warning(
-                                        f"Failed to process chunk {futures[future][0]}"
-                                    )
-                            except Exception as e:
-                                logger.error(
-                                    f"Error processing chunk {futures[future][0]}: {str(e)}"
-                                )
+                            future.result()
 
         finally:
             conn.close()
@@ -400,59 +358,44 @@ class Push:
     @staticmethod
     def process_chunk(
         chunk_index,
-        id_at_offset,
-        chunk_size,
-        num_chunks,
+        first_id,
+        num_rows,
         data_dir,
         conn_str,
-        config,
         limit_query,
         columns,
         table_name,
     ):
+        """Export `num_rows` rows to a JSONL file, starting from `first_id` included."""
         chunk_file = data_dir / f"chunk_{chunk_index}_{table_name}.jsonl"
 
         # Skip if file already exists
         if chunk_file.exists():
             logger.info(f"Skipping chunk {chunk_index} because it already exists")
-            return True
+            return
 
+        condition = "AND" if "where" in limit_query.lower() else "WHERE"
+        copy_sql = f"""
+            COPY (
+                SELECT row_to_json(t)
+                FROM (
+                    SELECT {columns}
+                    FROM {table_name}
+                    {limit_query} {condition} id >= '{first_id}'
+                    ORDER BY id LIMIT {num_rows}
+                ) t
+            ) TO STDOUT;
+        """
+
+        # Only complete chunks get the final name, since existing files are reused
+        partial_file = chunk_file.with_suffix(".partial")
         worker_conn = psycopg2.connect(conn_str)
         try:
-            if id_at_offset is None:
-                return False
-
-            # Build the COPY query
-            copy_sql = f"""
-                    COPY (
-                        SELECT row_to_json(t)
-                        FROM (
-                            SELECT {columns}
-                            FROM {table_name}
-                            {limit_query}
-                """
-
-            if "where" in limit_query.lower():
-                copy_sql += f" AND id > '{id_at_offset}'"
-            else:
-                copy_sql += f" WHERE id > '{id_at_offset}'"
-
-            # If we're on the last chunk, we need to copy all the remaining rows
-            if chunk_index == num_chunks:
-                copy_sql += " ORDER BY id) t) TO STDOUT;"
-            else:
-                copy_sql += f" ORDER BY id LIMIT {chunk_size}) t) TO STDOUT;"
-
-            with open(chunk_file, "w") as f:
-                with worker_conn.cursor() as cur:
-                    cur.copy_expert(copy_sql, f)
-
-            return True
-        except Exception as e:
-            logger.error(f"Error processing chunk {chunk_index}: {str(e)}")
-            return False
+            with open(partial_file, "w") as f, worker_conn.cursor() as cur:
+                cur.copy_expert(copy_sql, f)
         finally:
             worker_conn.close()
+        partial_file.rename(chunk_file)
 
     def load_dataset(self, data_dir: Path) -> Dataset:
         """
@@ -481,34 +424,6 @@ class Push:
                 batched=True,
                 num_proc=self.config.num_workers,
                 desc="Converting species column to string",
-            )
-
-        # Convert compressed charge density fields from nested lists to JSON strings
-        json_serialized_columns = [
-            "compressed_charge_density",
-            "compressed_aeccar0",
-            "compressed_aeccar1",
-            "compressed_aeccar2",
-        ]
-        columns_to_convert = [
-            col
-            for col in json_serialized_columns
-            if col in dataset["train"].column_names
-        ]
-        if columns_to_convert:
-
-            def convert_charge_density(batch):
-                for col in columns_to_convert:
-                    batch[col] = [
-                        json.dumps(v) if v is not None else None for v in batch[col]
-                    ]
-                return batch
-
-            dataset = dataset.map(
-                convert_charge_density,
-                batched=True,
-                num_proc=self.config.num_workers,
-                desc="Converting charge density columns to string",
             )
 
         for split in dataset.keys():
